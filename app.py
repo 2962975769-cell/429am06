@@ -5,14 +5,36 @@ import plotly.express as px
 import plotly.graph_objects as go
 from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional
+from enum import Enum
 
-from database import DatabaseManager
-from data_collector import DataCollector
-from analyzer import HealthAnalyzer
-from report_generator import WeeklyReportGenerator
+from config.constants import SyncStatus
+from core.exceptions import ValidationError, AuthenticationError, SyncError
+from core.logger import get_logger
+from core.validators import (
+    validate_sleep_record, validate_activity_record,
+    validate_heart_rate_record, validate_weight_record
+)
+
+from auth.service import UserService
+from auth.models import User, ApiCredential, UserProfile
+
+from data.database import DatabaseManager, get_db_manager
+
+from analysis.ml_models import (
+    HealthPredictor, train_models,
+    SleepPredictor, HeartRatePredictor, TrendPredictor
+)
+
+from apis.syncer import DataSyncer
+from apis.apple_health import AppleHealthAPI
+from apis.google_fit import GoogleFitAPI
+
 from models import (
     SleepRecord, ActivityRecord, HeartRateRecord, WeightRecord
 )
+
+from analyzer import HealthAnalyzer
+from report_generator import WeeklyReportGenerator
 
 st.set_page_config(
     page_title="个人健康数据仪表盘",
@@ -21,43 +43,203 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
+logger = get_logger()
+
+
+class PageState(Enum):
+    LOGIN = "login"
+    REGISTER = "register"
+    MAIN = "main"
+
+
+def init_session_state():
+    if "page_state" not in st.session_state:
+        st.session_state.page_state = PageState.LOGIN
+    
+    if "user" not in st.session_state:
+        st.session_state.user = None
+    
+    if "user_id" not in st.session_state:
+        st.session_state.user_id = 1
+    
+    if "token" not in st.session_state:
+        st.session_state.token = None
+
 
 @st.cache_resource
-def init_services():
-    db = DatabaseManager()
-    collector = DataCollector(db)
+def get_services():
+    db = get_db_manager()
+    user_service = UserService(db)
     analyzer = HealthAnalyzer(db)
     reporter = WeeklyReportGenerator(db)
-    return db, collector, analyzer, reporter
+    predictor = HealthPredictor(db)
+    
+    return db, user_service, analyzer, reporter, predictor
 
 
-db, collector, analyzer, reporter = init_services()
+def show_login_page():
+    st.title("🔐 欢迎使用健康数据仪表盘")
+    
+    col1, col2, col3 = st.columns([1, 2, 1])
+    
+    with col2:
+        st.markdown("---")
+        st.subheader("用户登录")
+        
+        username = st.text_input("用户名", key="login_username")
+        password = st.text_input("密码", type="password", key="login_password")
+        
+        col_login, col_register = st.columns(2)
+        
+        with col_login:
+            if st.button("登录", type="primary", use_container_width=True):
+                if not username or not password:
+                    st.error("请输入用户名和密码")
+                else:
+                    db, user_service, _, _, _ = get_services()
+                    
+                    try:
+                        result = user_service.authenticate_user(username, password)
+                        
+                        st.session_state.user = result["user"]
+                        st.session_state.user_id = result["user"].user_id
+                        st.session_state.token = result["token"]
+                        st.session_state.page_state = PageState.MAIN
+                        
+                        st.success("登录成功！")
+                        st.rerun()
+                        
+                    except AuthenticationError as e:
+                        st.error(str(e))
+                    except Exception as e:
+                        logger.log_exception("登录失败", e)
+                        st.error(f"登录失败: {str(e)}")
+        
+        with col_register:
+            if st.button("注册新用户", use_container_width=True):
+                st.session_state.page_state = PageState.REGISTER
+                st.rerun()
+        
+        st.markdown("---")
+        st.info("默认测试账号: admin / admin123")
+        
+        with st.expander("使用游客模式体验"):
+            st.write("游客模式下，数据将存储在默认用户账户中")
+            if st.button("进入游客模式"):
+                st.session_state.user_id = 1
+                st.session_state.page_state = PageState.MAIN
+                st.rerun()
 
 
-def main():
+def show_register_page():
+    st.title("🔐 用户注册")
+    
+    col1, col2, col3 = st.columns([1, 2, 1])
+    
+    with col2:
+        st.markdown("---")
+        st.subheader("创建新账户")
+        
+        username = st.text_input("用户名", key="reg_username")
+        email = st.text_input("邮箱", key="reg_email")
+        password = st.text_input("密码", type="password", key="reg_password")
+        confirm_password = st.text_input("确认密码", type="password", key="reg_confirm")
+        
+        display_name = st.text_input("显示名称", key="reg_display_name")
+        
+        col_back, col_register = st.columns(2)
+        
+        with col_back:
+            if st.button("返回登录", use_container_width=True):
+                st.session_state.page_state = PageState.LOGIN
+                st.rerun()
+        
+        with col_register:
+            if st.button("注册", type="primary", use_container_width=True):
+                if not username or not password:
+                    st.error("用户名和密码为必填项")
+                elif password != confirm_password:
+                    st.error("两次输入的密码不一致")
+                elif len(password) < 6:
+                    st.error("密码至少需要6个字符")
+                else:
+                    db, user_service, _, _, _ = get_services()
+                    
+                    try:
+                        user = user_service.register_user(
+                            username=username,
+                            password=password,
+                            email=email,
+                            display_name=display_name
+                        )
+                        
+                        st.success(f"注册成功！欢迎，{user.username}")
+                        st.session_state.page_state = PageState.LOGIN
+                        st.rerun()
+                        
+                    except Exception as e:
+                        logger.log_exception("注册失败", e)
+                        st.error(f"注册失败: {str(e)}")
+
+
+def show_main_app():
+    db, user_service, analyzer, reporter, predictor = get_services()
+    
+    user_id = st.session_state.user_id
+    user = st.session_state.user
+    
     st.title("❤️ 个人健康数据仪表盘")
-    st.markdown("---")
     
-    page = st.sidebar.selectbox(
-        "导航",
-        ["数据概览", "趋势分析", "关联分析", "健康周报", "数据管理", "导入数据"]
-    )
+    with st.sidebar:
+        if user:
+            st.markdown(f"**当前用户**: {user.display_name or user.username}")
+            st.markdown(f"**角色**: {user.role}")
+            
+            if st.button("退出登录"):
+                st.session_state.page_state = PageState.LOGIN
+                st.session_state.user = None
+                st.session_state.user_id = 1
+                st.session_state.token = None
+                st.rerun()
+        else:
+            st.markdown("**模式**: 游客模式")
+            st.info("登录后可启用多用户和API同步功能")
+        
+        st.markdown("---")
+        
+        page = st.selectbox(
+            "导航",
+            [
+                "📊 数据概览",
+                "📈 趋势分析",
+                "🔗 关联分析",
+                "🤖 AI预测",
+                "📋 健康周报",
+                "🔄 数据同步",
+                "🗂️ 数据管理",
+                "📥 导入数据",
+                "👤 账户设置"
+            ]
+        )
     
-    if page == "数据概览":
-        show_overview()
-    elif page == "趋势分析":
-        show_trends()
-    elif page == "关联分析":
-        show_correlations()
-    elif page == "健康周报":
-        show_weekly_report()
-    elif page == "数据管理":
-        show_data_management()
-    elif page == "导入数据":
-        show_data_import()
+    page_mapping = {
+        "📊 数据概览": show_overview,
+        "📈 趋势分析": show_trends,
+        "🔗 关联分析": show_correlations,
+        "🤖 AI预测": show_ai_prediction,
+        "📋 健康周报": show_weekly_report,
+        "🔄 数据同步": show_data_sync,
+        "🗂️ 数据管理": show_data_management,
+        "📥 导入数据": show_data_import,
+        "👤 账户设置": show_account_settings
+    }
+    
+    page_func = page_mapping.get(page)
+    if page_func:
+        page_func(db, analyzer, reporter, predictor, user_id)
 
 
-def show_overview():
+def show_overview(db: DatabaseManager, analyzer, reporter, predictor, user_id: int):
     st.header("📊 数据概览")
     
     col1, col2 = st.columns(2)
@@ -205,7 +387,7 @@ def show_overview():
                 st.plotly_chart(fig2, use_container_width=True)
 
 
-def show_trends():
+def show_trends(db: DatabaseManager, analyzer, reporter, predictor, user_id: int):
     st.header("📈 趋势分析")
     
     col1, col2 = st.columns(2)
@@ -304,7 +486,7 @@ def show_trends():
                 st.metric("样本数", f"{stats['count']}")
 
 
-def show_correlations():
+def show_correlations(db: DatabaseManager, analyzer, reporter, predictor, user_id: int):
     st.header("🔗 跨维度关联分析")
     
     col1, col2 = st.columns(2)
@@ -430,7 +612,230 @@ def show_correlations():
             st.plotly_chart(fig, use_container_width=True)
 
 
-def show_weekly_report():
+def show_ai_prediction(db: DatabaseManager, analyzer, reporter, predictor, user_id: int):
+    st.header("🤖 AI健康预测与分析")
+    
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "睡眠预测", "心率影响预测", "趋势预测", "异常检测"
+    ])
+    
+    with tab1:
+        st.subheader("睡眠预测")
+        
+        try:
+            if st.button("训练睡眠预测模型", key="train_sleep"):
+                with st.spinner("正在训练模型..."):
+                    results = train_models(db, force_retrain=True)
+                    st.success("模型训练完成！")
+                    st.json(results)
+            
+            st.markdown("---")
+            st.subheader("预测下一晚上的睡眠时长")
+            
+            if st.button("执行预测", type="primary"):
+                with st.spinner("正在进行预测..."):
+                    try:
+                        result = predictor.predict_next_day_sleep()
+                        
+                        col1, col2, col3 = st.columns(3)
+                        
+                        with col1:
+                            st.metric(
+                                "预测睡眠时长",
+                                f"{result.value} 小时",
+                                delta=None
+                            )
+                        
+                        with col2:
+                            st.metric(
+                                "置信度",
+                                f"{result.confidence * 100:.1f}%"
+                            )
+                        
+                        with col3:
+                            st.metric(
+                                "预测类型",
+                                result.model_info.get("type", "unknown")
+                            )
+                        
+                        if result.uncertainty:
+                            st.info(f"预测范围: {result.uncertainty['lower']} - {result.uncertainty['upper']} 小时")
+                        
+                        st.markdown("---")
+                        st.subheader("历史数据")
+                        if result.historical_data is not None and not result.historical_data.empty:
+                            hist_df = result.historical_data.copy()
+                            if 'sleep_total_minutes' in hist_df.columns:
+                                fig = px.line(
+                                    hist_df, x="date", y="sleep_total_minutes",
+                                    title="最近30天睡眠历史",
+                                    labels={"sleep_total_minutes": "睡眠时长 (分钟)", "date": "日期"}
+                                )
+                                st.plotly_chart(fig, use_container_width=True)
+                    
+                    except Exception as e:
+                        logger.log_exception("睡眠预测失败", e)
+                        st.warning(f"预测时出现问题: {str(e)}")
+                        st.info("可能需要更多历史数据才能进行准确预测")
+        
+        except Exception as e:
+            logger.log_exception("AI预测模块异常", e)
+            st.error(f"AI预测模块异常: {str(e)}")
+    
+    with tab2:
+        st.subheader("生活方式对心率的影响预测")
+        
+        col1, col2 = st.columns(2)
+        with col1:
+            sleep_hours = st.slider("计划睡眠时长 (小时)", 3.0, 12.0, 7.0, 0.5)
+        with col2:
+            steps = st.slider("计划每日步数", 0, 20000, 8000, 500)
+        
+        if st.button("预测对心率的影响", key="predict_hr"):
+            try:
+                result = predictor.predict_hr_effect(sleep_hours, steps)
+                
+                st.success("预测完成！")
+                
+                col1, col2, col3 = st.columns(3)
+                
+                with col1:
+                    st.metric(
+                        "预测静息心率",
+                        f"{result.value} BPM",
+                        delta=None
+                    )
+                
+                with col2:
+                    st.metric(
+                        "置信度",
+                        f"{result.confidence * 100:.1f}%"
+                    )
+                
+                with col3:
+                    if result.uncertainty:
+                        st.metric(
+                            "预测范围",
+                            f"{result.uncertainty['lower']} - {result.uncertainty['upper']} BPM"
+                        )
+                
+                st.markdown("---")
+                st.subheader("预测依据")
+                st.json(result.model_info)
+            
+            except Exception as e:
+                logger.log_exception("心率预测失败", e)
+                st.error(f"预测失败: {str(e)}")
+    
+    with tab3:
+        st.subheader("健康趋势预测")
+        
+        metric_map = {
+            "睡眠时长": "sleep",
+            "每日步数": "activity",
+            "静息心率": "heart_rate",
+            "体重": "weight"
+        }
+        
+        col1, col2 = st.columns(2)
+        with col1:
+            metric = st.selectbox("选择指标", list(metric_map.keys()))
+        with col2:
+            days_ahead = st.slider("预测天数", 1, 14, 7)
+        
+        if st.button("预测趋势", key="predict_trend"):
+            try:
+                trend_predictor = TrendPredictor(db)
+                result = trend_predictor.predict_trend(
+                    metric_map[metric],
+                    days_ahead=days_ahead
+                )
+                
+                st.success(f"趋势预测完成！")
+                
+                col1, col2, col3 = st.columns(3)
+                
+                with col1:
+                    st.metric(
+                        "预测方法",
+                        result.get("prediction_type", "unknown")
+                    )
+                
+                with col2:
+                    st.metric(
+                        "趋势方向",
+                        result.get("trend_direction", "稳定")
+                    )
+                
+                with col3:
+                    st.metric(
+                        "变化斜率",
+                        f"{result.get('trend_slope', 0):.4f}"
+                    )
+                
+                st.markdown("---")
+                st.subheader(f"未来 {days_ahead} 天预测值")
+                
+                pred_dates = [date.today() + timedelta(days=i+1) for i in range(days_ahead)]
+                pred_values = result.get("predicted_values", [])
+                
+                if pred_values:
+                    pred_df = pd.DataFrame({
+                        "日期": pred_dates,
+                        "预测值": pred_values
+                    })
+                    
+                    fig = px.line(
+                        pred_df, x="日期", y="预测值",
+                        title=f"{metric} 未来 {days_ahead} 天预测",
+                        markers=True
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
+                    
+                    st.dataframe(pred_df, use_container_width=True)
+            
+            except Exception as e:
+                logger.log_exception("趋势预测失败", e)
+                st.error(f"预测失败: {str(e)}")
+    
+    with tab4:
+        st.subheader("异常检测")
+        
+        if st.button("检测睡眠异常", key="detect_anomalies"):
+            with st.spinner("正在分析..."):
+                anomalies = predictor.detect_anomalies()
+                
+                sleep_anomalies = anomalies.get("sleep", [])
+                
+                if not sleep_anomalies:
+                    st.success("未检测到异常睡眠模式！")
+                else:
+                    st.warning(f"检测到 {len(sleep_anomalies)} 个异常模式！")
+                    
+                    for i, anomaly in enumerate(sleep_anomalies, 1):
+                        with st.expander(
+                            f"异常 {i} - {anomaly.timestamp} "
+                            f"[{anomaly.severity.upper()}]"
+                        ):
+                            col1, col2, col3 = st.columns(3)
+                            
+                            with col1:
+                                st.metric("实际值", f"{anomaly.value} 小时")
+                            with col2:
+                                st.metric("预期值", f"{anomaly.expected_value} 小时")
+                            with col3:
+                                st.metric(
+                                    "偏离程度",
+                                    f"{anomaly.deviation_percent:.1f}%",
+                                    delta=None
+                                )
+                            
+                            st.markdown("**建议:**")
+                            for rec in anomaly.recommendations:
+                                st.markdown(f"- {rec}")
+
+
+def show_weekly_report(db: DatabaseManager, analyzer, reporter, predictor, user_id: int):
     st.header("📋 健康周报")
     
     tab1, tab2 = st.tabs(["生成新报告", "历史报告"])
@@ -592,7 +997,164 @@ def show_weekly_report():
                             st.metric("静息心率", f"{summary['heart_rate'].get('avg_resting_hr', 'N/A')} BPM")
 
 
-def show_data_management():
+def show_data_sync(db: DatabaseManager, analyzer, reporter, predictor, user_id: int):
+    st.header("🔄 数据同步")
+    
+    syncer = DataSyncer(user_id, db)
+    
+    tab1, tab2, tab3 = st.tabs(["同步设置", "执行同步", "同步历史"])
+    
+    with tab1:
+        st.subheader("已连接的数据源")
+        
+        connected = syncer.get_connected_providers()
+        all_providers = syncer.get_available_providers()
+        
+        provider_names = {
+            "apple_health": "Apple Health",
+            "google_fit": "Google Fit"
+        }
+        
+        for provider in all_providers:
+            provider_name = provider_names.get(provider, provider)
+            is_connected = provider in connected
+            
+            with st.expander(f"{provider_name} - {'已连接' if is_connected else '未连接'}"):
+                if is_connected:
+                    st.success(f"{provider_name} 已连接")
+                    
+                    col1, col2 = st.columns(2)
+                    with col1:
+                        if st.button(f"断开 {provider_name}", key=f"disconnect_{provider}"):
+                            st.info("断开连接功能开发中...")
+                else:
+                    st.warning(f"{provider_name} 未连接")
+                    
+                    st.markdown("""
+                    **连接步骤** (目前使用模拟模式):
+                    1. 点击下方按钮直接使用模拟数据
+                    2. 模拟数据将自动生成用于测试
+                    
+                    实际生产环境需要:
+                    - OAuth2 授权
+                    - API 密钥配置
+                    """)
+                    
+                    if st.button(f"启用 {provider_name} 模拟模式", key=f"enable_{provider}"):
+                        st.success(f"{provider_name} 模拟模式已启用！")
+    
+    with tab2:
+        st.subheader("执行同步")
+        
+        col1, col2 = st.columns(2)
+        with col1:
+            sync_start = st.date_input("开始日期", date.today() - timedelta(days=14))
+        with col2:
+            sync_end = st.date_input("结束日期", date.today())
+        
+        col1, col2 = st.columns(2)
+        with col1:
+            use_simulation = st.checkbox("使用模拟数据", value=True, help="开启后将生成模拟数据用于测试")
+        with col2:
+            parallel_sync = st.checkbox("并行同步", value=False)
+        
+        if st.button("开始同步", type="primary", use_container_width=True):
+            with st.spinner("正在同步数据..."):
+                try:
+                    results = syncer.sync_all(
+                        start_date=sync_start,
+                        end_date=sync_end,
+                        use_simulation=use_simulation,
+                        parallel=parallel_sync
+                    )
+                    
+                    if not results:
+                        st.warning("没有连接的数据源")
+                    else:
+                        st.success("同步完成！")
+                        
+                        for provider, result in results.items():
+                            provider_name = provider_names.get(provider, provider)
+                            
+                            with st.expander(
+                                f"{provider_name} - "
+                                f"{'成功' if result.status == SyncStatus.COMPLETED.value else '失败'}",
+                                expanded=True
+                            ):
+                                if result.status == SyncStatus.COMPLETED.value:
+                                    col1, col2, col3 = st.columns(3)
+                                    
+                                    with col1:
+                                        st.metric("处理记录", result.records_processed)
+                                    with col2:
+                                        st.metric("新增记录", result.records_added)
+                                    with col3:
+                                        st.metric("更新记录", result.records_updated)
+                                    
+                                    if result.records_failed > 0:
+                                        st.warning(f"失败记录: {result.records_failed}")
+                                else:
+                                    st.error(f"同步失败: {result.error_message}")
+                
+                except Exception as e:
+                    logger.log_exception("同步失败", e)
+                    st.error(f"同步过程中出现错误: {str(e)}")
+        
+        st.markdown("---")
+        st.subheader("单独数据源同步")
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            if st.button("同步 Apple Health", use_container_width=True):
+                with st.spinner("同步中..."):
+                    try:
+                        result = syncer.sync_provider(
+                            "apple_health",
+                            start_date=sync_start,
+                            end_date=sync_end,
+                            use_simulation=use_simulation
+                        )
+                        
+                        if result.status == SyncStatus.COMPLETED.value:
+                            st.success(f"Apple Health 同步完成: {result.records_processed} 条记录")
+                        else:
+                            st.error(f"同步失败: {result.error_message}")
+                    except Exception as e:
+                        st.error(f"同步异常: {str(e)}")
+        
+        with col2:
+            if st.button("同步 Google Fit", use_container_width=True):
+                with st.spinner("同步中..."):
+                    try:
+                        result = syncer.sync_provider(
+                            "google_fit",
+                            start_date=sync_start,
+                            end_date=sync_end,
+                            use_simulation=use_simulation
+                        )
+                        
+                        if result.status == SyncStatus.COMPLETED.value:
+                            st.success(f"Google Fit 同步完成: {result.records_processed} 条记录")
+                        else:
+                            st.error(f"同步失败: {result.error_message}")
+                    except Exception as e:
+                        st.error(f"同步异常: {str(e)}")
+    
+    with tab3:
+        st.subheader("同步历史")
+        st.info("同步历史记录功能开发中...")
+        
+        st.markdown("""
+        已规划功能:
+        - 显示最近同步记录
+        - 同步状态和详细信息
+        - 失败记录重传
+        - 数据冲突解决
+        """)
+
+
+def show_data_management(db: DatabaseManager, analyzer, reporter, predictor, user_id: int):
     st.header("🗂️ 数据管理")
     
     record_type = st.selectbox(
@@ -616,107 +1178,134 @@ def show_data_management():
         
         record_date = st.date_input("日期", date.today())
         
-        if record_code == "sleep":
-            col1, col2 = st.columns(2)
-            with col1:
-                bed_hour = st.time_input("上床时间", value=datetime.strptime("22:00", "%H:%M").time())
-                total_minutes = st.number_input("总睡眠时长 (分钟)", min_value=0, max_value=720, value=420)
-                deep_minutes = st.number_input("深度睡眠 (分钟)", min_value=0, max_value=total_minutes, value=90)
-            with col2:
-                wake_hour = st.time_input("起床时间", value=datetime.strptime("06:00", "%H:%M").time())
-                rem_minutes = st.number_input("REM睡眠 (分钟)", min_value=0, max_value=total_minutes-deep_minutes, value=100)
-                efficiency = st.slider("睡眠效率 (%)", min_value=0, max_value=100, value=85)
+        try:
+            if record_code == "sleep":
+                col1, col2 = st.columns(2)
+                with col1:
+                    bed_hour = st.time_input("上床时间", value=datetime.strptime("22:00", "%H:%M").time())
+                    total_minutes = st.number_input("总睡眠时长 (分钟)", min_value=0, max_value=720, value=420)
+                    deep_minutes = st.number_input("深度睡眠 (分钟)", min_value=0, max_value=total_minutes, value=90)
+                with col2:
+                    wake_hour = st.time_input("起床时间", value=datetime.strptime("06:00", "%H:%M").time())
+                    rem_minutes = st.number_input("REM睡眠 (分钟)", min_value=0, max_value=total_minutes-deep_minutes, value=100)
+                    efficiency = st.slider("睡眠效率 (%)", min_value=0, max_value=100, value=85)
+                
+                if st.button("保存睡眠记录"):
+                    record = SleepRecord(
+                        record_date=record_date,
+                        bed_time=datetime.combine(record_date, bed_hour),
+                        wake_time=datetime.combine(record_date + timedelta(days=1), wake_hour) 
+                                  if wake_hour.hour < bed_hour.hour else datetime.combine(record_date, wake_hour),
+                        total_minutes=total_minutes,
+                        deep_minutes=deep_minutes,
+                        rem_minutes=rem_minutes,
+                        light_minutes=total_minutes - deep_minutes - rem_minutes 
+                                      if total_minutes > deep_minutes + rem_minutes else 0,
+                        sleep_efficiency=efficiency,
+                        source="manual"
+                    )
+                    
+                    validation = validate_sleep_record(record, raise_error=False)
+                    if validation.is_valid:
+                        db.save_sleep_record(record, user_id=user_id)
+                        st.success("睡眠记录保存成功！")
+                    else:
+                        st.error(f"数据验证失败: {validation.errors}")
             
-            if st.button("保存睡眠记录"):
-                record = SleepRecord(
-                    record_date=record_date,
-                    bed_time=datetime.combine(record_date, bed_hour),
-                    wake_time=datetime.combine(record_date + timedelta(days=1), wake_hour) 
-                              if wake_hour.hour < bed_hour.hour else datetime.combine(record_date, wake_hour),
-                    total_minutes=total_minutes,
-                    deep_minutes=deep_minutes,
-                    rem_minutes=rem_minutes,
-                    light_minutes=total_minutes - deep_minutes - rem_minutes 
-                                  if total_minutes > deep_minutes + rem_minutes else 0,
-                    sleep_efficiency=efficiency,
-                    source="manual"
-                )
-                db.save_sleep_record(record)
-                st.success("睡眠记录保存成功！")
+            elif record_code == "activity":
+                col1, col2 = st.columns(2)
+                with col1:
+                    steps = st.number_input("步数", min_value=0, max_value=50000, value=8000, step=100)
+                    active_minutes = st.number_input("活动分钟数", min_value=0, max_value=480, value=45)
+                    calories = st.number_input("消耗卡路里", min_value=0, max_value=5000, value=2200)
+                with col2:
+                    distance = st.number_input("距离 (公里)", min_value=0.0, max_value=100.0, value=5.0, step=0.1)
+                    floors = st.number_input("爬楼层数", min_value=0, max_value=100, value=10)
+                    activity_type = st.selectbox(
+                        "活动类型",
+                        ["walking", "running", "cycling", "strength_training", "yoga", "其他"]
+                    )
+                
+                if st.button("保存活动记录"):
+                    record = ActivityRecord(
+                        record_date=record_date,
+                        steps=steps,
+                        active_minutes=active_minutes,
+                        calories_burned=calories,
+                        distance_km=distance,
+                        floors_climbed=floors,
+                        activity_type=activity_type,
+                        source="manual"
+                    )
+                    
+                    validation = validate_activity_record(record, raise_error=False)
+                    if validation.is_valid:
+                        db.save_activity_record(record, user_id=user_id)
+                        st.success("活动记录保存成功！")
+                    else:
+                        st.error(f"数据验证失败: {validation.errors}")
+            
+            elif record_code == "heart_rate":
+                col1, col2 = st.columns(2)
+                with col1:
+                    resting_hr = st.number_input("静息心率 (BPM)", min_value=30, max_value=150, value=65)
+                    avg_hr = st.number_input("平均心率 (BPM)", min_value=40, max_value=180, value=75)
+                with col2:
+                    max_hr = st.number_input("最高心率 (BPM)", min_value=50, max_value=220, value=120)
+                    hrv = st.number_input("心率变异性 (ms)", min_value=0, max_value=100, value=45)
+                
+                if st.button("保存心率记录"):
+                    record = HeartRateRecord(
+                        record_date=record_date,
+                        resting_hr=resting_hr,
+                        avg_hr=avg_hr,
+                        max_hr=max_hr,
+                        min_hr=resting_hr - 5 if resting_hr > 5 else None,
+                        hr_variability=hrv,
+                        source="manual"
+                    )
+                    
+                    validation = validate_heart_rate_record(record, raise_error=False)
+                    if validation.is_valid:
+                        db.save_heart_rate_record(record, user_id=user_id)
+                        st.success("心率记录保存成功！")
+                    else:
+                        st.error(f"数据验证失败: {validation.errors}")
+            
+            elif record_code == "weight":
+                col1, col2 = st.columns(2)
+                with col1:
+                    weight_kg = st.number_input("体重 (kg)", min_value=30.0, max_value=200.0, value=70.0, step=0.1)
+                    body_fat = st.number_input("体脂率 (%)", min_value=5.0, max_value=60.0, value=22.0, step=0.1)
+                with col2:
+                    height = st.number_input("身高 (米)", min_value=1.0, max_value=2.5, value=1.75, step=0.01)
+                    muscle_mass = st.number_input("肌肉量 (kg)", min_value=0.0, max_value=100.0, value=35.0, step=0.1)
+                
+                bmi = weight_kg / (height ** 2) if height > 0 else 0
+                st.info(f"计算的 BMI: {bmi:.1f}")
+                
+                if st.button("保存体重记录"):
+                    record = WeightRecord(
+                        record_date=record_date,
+                        weight_kg=weight_kg,
+                        body_fat_percent=body_fat,
+                        bmi=round(bmi, 1),
+                        muscle_mass_kg=muscle_mass,
+                        source="manual"
+                    )
+                    
+                    validation = validate_weight_record(record, raise_error=False)
+                    if validation.is_valid:
+                        db.save_weight_record(record, user_id=user_id)
+                        st.success("体重记录保存成功！")
+                    else:
+                        st.error(f"数据验证失败: {validation.errors}")
         
-        elif record_code == "activity":
-            col1, col2 = st.columns(2)
-            with col1:
-                steps = st.number_input("步数", min_value=0, max_value=50000, value=8000, step=100)
-                active_minutes = st.number_input("活动分钟数", min_value=0, max_value=480, value=45)
-                calories = st.number_input("消耗卡路里", min_value=0, max_value=5000, value=2200)
-            with col2:
-                distance = st.number_input("距离 (公里)", min_value=0.0, max_value=100.0, value=5.0, step=0.1)
-                floors = st.number_input("爬楼层数", min_value=0, max_value=100, value=10)
-                activity_type = st.selectbox(
-                    "活动类型",
-                    ["walking", "running", "cycling", "strength_training", "yoga", "其他"]
-                )
-            
-            if st.button("保存活动记录"):
-                record = ActivityRecord(
-                    record_date=record_date,
-                    steps=steps,
-                    active_minutes=active_minutes,
-                    calories_burned=calories,
-                    distance_km=distance,
-                    floors_climbed=floors,
-                    activity_type=activity_type,
-                    source="manual"
-                )
-                db.save_activity_record(record)
-                st.success("活动记录保存成功！")
-        
-        elif record_code == "heart_rate":
-            col1, col2 = st.columns(2)
-            with col1:
-                resting_hr = st.number_input("静息心率 (BPM)", min_value=30, max_value=150, value=65)
-                avg_hr = st.number_input("平均心率 (BPM)", min_value=40, max_value=180, value=75)
-            with col2:
-                max_hr = st.number_input("最高心率 (BPM)", min_value=50, max_value=220, value=120)
-                hrv = st.number_input("心率变异性 (ms)", min_value=0, max_value=100, value=45)
-            
-            if st.button("保存心率记录"):
-                record = HeartRateRecord(
-                    record_date=record_date,
-                    resting_hr=resting_hr,
-                    avg_hr=avg_hr,
-                    max_hr=max_hr,
-                    min_hr=resting_hr - 5 if resting_hr > 5 else None,
-                    hr_variability=hrv,
-                    source="manual"
-                )
-                db.save_heart_rate_record(record)
-                st.success("心率记录保存成功！")
-        
-        elif record_code == "weight":
-            col1, col2 = st.columns(2)
-            with col1:
-                weight_kg = st.number_input("体重 (kg)", min_value=30.0, max_value=200.0, value=70.0, step=0.1)
-                body_fat = st.number_input("体脂率 (%)", min_value=5.0, max_value=60.0, value=22.0, step=0.1)
-            with col2:
-                height = st.number_input("身高 (米)", min_value=1.0, max_value=2.5, value=1.75, step=0.01)
-                muscle_mass = st.number_input("肌肉量 (kg)", min_value=0.0, max_value=100.0, value=35.0, step=0.1)
-            
-            bmi = weight_kg / (height ** 2) if height > 0 else 0
-            st.info(f"计算的 BMI: {bmi:.1f}")
-            
-            if st.button("保存体重记录"):
-                record = WeightRecord(
-                    record_date=record_date,
-                    weight_kg=weight_kg,
-                    body_fat_percent=body_fat,
-                    bmi=round(bmi, 1),
-                    muscle_mass_kg=muscle_mass,
-                    source="manual"
-                )
-                db.save_weight_record(record)
-                st.success("体重记录保存成功！")
+        except ValidationError as e:
+            st.error(f"数据验证错误: {e.message}")
+        except Exception as e:
+            logger.log_exception("保存记录失败", e)
+            st.error(f"保存失败: {str(e)}")
     
     with tab2:
         st.subheader(f"查看{record_type}数据")
@@ -728,7 +1317,7 @@ def show_data_management():
             view_end = st.date_input("结束日期", date.today())
         
         if record_code == "sleep":
-            records = db.get_sleep_records(view_start, view_end)
+            records = db.get_sleep_records(view_start, view_end, user_id=user_id)
             if records:
                 data = []
                 for r in records:
@@ -745,7 +1334,7 @@ def show_data_management():
                 st.info("暂无数据")
         
         elif record_code == "activity":
-            records = db.get_activity_records(view_start, view_end)
+            records = db.get_activity_records(view_start, view_end, user_id=user_id)
             if records:
                 data = []
                 for r in records:
@@ -762,7 +1351,7 @@ def show_data_management():
                 st.info("暂无数据")
         
         elif record_code == "heart_rate":
-            records = db.get_heart_rate_records(view_start, view_end)
+            records = db.get_heart_rate_records(view_start, view_end, user_id=user_id)
             if records:
                 data = []
                 for r in records:
@@ -779,7 +1368,7 @@ def show_data_management():
                 st.info("暂无数据")
         
         elif record_code == "weight":
-            records = db.get_weight_records(view_start, view_end)
+            records = db.get_weight_records(view_start, view_end, user_id=user_id)
             if records:
                 data = []
                 for r in records:
@@ -796,13 +1385,14 @@ def show_data_management():
                 st.info("暂无数据")
 
 
-def show_data_import():
+def show_data_import(db: DatabaseManager, analyzer, reporter, predictor, user_id: int):
     st.header("📥 数据导入")
     
     st.markdown("""
     此页面允许您从不同来源导入健康数据。目前支持:
     - **模拟数据生成**: 用于测试和演示
-    - **手动批量输入**: 通过表单批量添加数据
+    - **Apple Health 模拟**: 模拟从 Apple Health 导入
+    - **Google Fit 模拟**: 模拟从 Google Fit 导入
     """)
     
     tab1, tab2, tab3 = st.tabs(["生成模拟数据", "模拟Apple Health", "模拟Google Fit"])
@@ -814,9 +1404,11 @@ def show_data_import():
         
         if st.button("生成模拟数据", type="primary"):
             with st.spinner(f"正在生成 {days} 天的健康数据..."):
+                from data_collector import DataCollector
+                collector = DataCollector(db)
                 collector.load_sample_data(days=days)
-                st.success(f"成功生成 {days} 天的健康数据！")
                 
+                st.success(f"成功生成 {days} 天的健康数据！")
                 st.info("数据已保存到本地数据库，您可以在「数据概览」页面查看")
     
     with tab2:
@@ -830,24 +1422,28 @@ def show_data_import():
         
         if st.button("从 Apple Health 导入"):
             with st.spinner("正在从 Apple Health 导入数据..."):
-                data = collector.import_from_source(
+                syncer = DataSyncer(user_id, db)
+                result = syncer.sync_provider(
                     "apple_health",
                     start_date=ah_start,
                     end_date=ah_end,
-                    save_to_db=True
+                    use_simulation=True
                 )
                 
-                st.success("导入成功！")
-                
-                col1, col2, col3, col4 = st.columns(4)
-                with col1:
-                    st.metric("睡眠记录", len(data.get("sleep", [])))
-                with col2:
-                    st.metric("活动记录", len(data.get("activity", [])))
-                with col3:
-                    st.metric("心率记录", len(data.get("heart_rate", [])))
-                with col4:
-                    st.metric("体重记录", len(data.get("weight", [])))
+                if result.status == SyncStatus.COMPLETED.value:
+                    st.success("导入成功！")
+                    
+                    col1, col2, col3, col4 = st.columns(4)
+                    with col1:
+                        st.metric("睡眠记录", result.metadata.get('sleep_count', 0) if result.metadata else 0)
+                    with col2:
+                        st.metric("活动记录", result.metadata.get('activity_count', 0) if result.metadata else 0)
+                    with col3:
+                        st.metric("心率记录", result.metadata.get('heart_rate_count', 0) if result.metadata else 0)
+                    with col4:
+                        st.metric("体重记录", result.metadata.get('weight_count', 0) if result.metadata else 0)
+                else:
+                    st.error(f"导入失败: {result.error_message}")
     
     with tab3:
         st.subheader("模拟 Google Fit 数据")
@@ -860,27 +1456,198 @@ def show_data_import():
         
         if st.button("从 Google Fit 导入"):
             with st.spinner("正在从 Google Fit 导入数据..."):
-                data = collector.import_from_source(
+                syncer = DataSyncer(user_id, db)
+                result = syncer.sync_provider(
                     "google_fit",
                     start_date=gf_start,
                     end_date=gf_end,
-                    save_to_db=True
+                    use_simulation=True
                 )
                 
-                st.success("导入成功！")
-                
-                col1, col2, col3, col4 = st.columns(4)
-                with col1:
-                    st.metric("睡眠记录", len(data.get("sleep", [])))
-                with col2:
-                    st.metric("活动记录", len(data.get("activity", [])))
-                with col3:
-                    st.metric("心率记录", len(data.get("heart_rate", [])))
-                with col4:
-                    st.metric("体重记录", len(data.get("weight", [])))
+                if result.status == SyncStatus.COMPLETED.value:
+                    st.success("导入成功！")
+                    
+                    col1, col2, col3, col4 = st.columns(4)
+                    with col1:
+                        st.metric("睡眠记录", result.metadata.get('sleep_count', 0) if result.metadata else 0)
+                    with col2:
+                        st.metric("活动记录", result.metadata.get('activity_count', 0) if result.metadata else 0)
+                    with col3:
+                        st.metric("心率记录", result.metadata.get('heart_rate_count', 0) if result.metadata else 0)
+                    with col4:
+                        st.metric("体重记录", result.metadata.get('weight_count', 0) if result.metadata else 0)
+                else:
+                    st.error(f"导入失败: {result.error_message}")
     
     st.markdown("---")
     st.info("💡 提示: 实际项目中，您需要连接真实的 Apple Health/Google Fit API。目前使用模拟器生成数据用于演示。")
+
+
+def show_account_settings(db: DatabaseManager, analyzer, reporter, predictor, user_id: int):
+    st.header("👤 账户设置")
+    
+    if not st.session_state.user:
+        st.warning("请先登录以访问账户设置")
+        st.info("游客模式下，数据存储在默认账户中")
+        return
+    
+    user = st.session_state.user
+    _, user_service, _, _, _ = get_services()
+    
+    tab1, tab2, tab3 = st.tabs(["个人信息", "安全设置", "数据管理"])
+    
+    with tab1:
+        st.subheader("个人信息")
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            st.metric("用户名", user.username)
+            st.metric("用户ID", user.user_id)
+        
+        with col2:
+            st.metric("角色", user.role)
+            st.metric("创建时间", str(user.created_at)[:10] if user.created_at else "N/A")
+        
+        st.markdown("---")
+        
+        st.subheader("编辑个人信息")
+        
+        new_display_name = st.text_input(
+            "显示名称",
+            value=user.display_name or ""
+        )
+        
+        new_email = st.text_input(
+            "邮箱",
+            value=user.email or ""
+        )
+        
+        if st.button("更新信息"):
+            try:
+                updated = user_service.update_user(
+                    user.user_id,
+                    display_name=new_display_name if new_display_name else None,
+                    email=new_email if new_email else None
+                )
+                
+                if updated:
+                    st.session_state.user = user_service.get_user_by_id(user.user_id)
+                    st.success("信息更新成功！")
+                    st.rerun()
+                else:
+                    st.warning("没有任何更改")
+            
+            except Exception as e:
+                logger.log_exception("更新用户信息失败", e)
+                st.error(f"更新失败: {str(e)}")
+    
+    with tab2:
+        st.subheader("安全设置")
+        
+        st.markdown("### 修改密码")
+        
+        current_password = st.text_input("当前密码", type="password")
+        new_password = st.text_input("新密码", type="password")
+        confirm_password = st.text_input("确认新密码", type="password")
+        
+        if st.button("修改密码"):
+            if not current_password:
+                st.error("请输入当前密码")
+            elif not new_password or not confirm_password:
+                st.error("请输入新密码并确认")
+            elif new_password != confirm_password:
+                st.error("两次输入的新密码不一致")
+            elif len(new_password) < 6:
+                st.error("新密码至少需要6个字符")
+            else:
+                try:
+                    success = user_service.change_password(
+                        user.user_id,
+                        current_password,
+                        new_password
+                    )
+                    
+                    if success:
+                        st.success("密码修改成功！")
+                    else:
+                        st.error("当前密码不正确")
+                
+                except Exception as e:
+                    logger.log_exception("修改密码失败", e)
+                    st.error(f"修改密码失败: {str(e)}")
+    
+    with tab3:
+        st.subheader("数据管理")
+        
+        st.markdown("### 数据统计")
+        
+        col1, col2, col3, col4 = st.columns(4)
+        
+        sleep_count = len(db.get_sleep_records(user_id=user_id))
+        activity_count = len(db.get_activity_records(user_id=user_id))
+        hr_count = len(db.get_heart_rate_records(user_id=user_id))
+        weight_count = len(db.get_weight_records(user_id=user_id))
+        
+        with col1:
+            st.metric("睡眠记录", sleep_count)
+        with col2:
+            st.metric("活动记录", activity_count)
+        with col3:
+            st.metric("心率记录", hr_count)
+        with col4:
+            st.metric("体重记录", weight_count)
+        
+        st.markdown("---")
+        st.markdown("### 危险区域")
+        
+        st.warning("以下操作不可逆，请谨慎操作！")
+        
+        if st.button("导出所有数据"):
+            st.info("数据导出功能开发中...")
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            if st.button("清空所有数据", type="secondary"):
+                st.warning("此操作将删除您的所有健康数据！")
+                if st.checkbox("我确认要删除所有数据"):
+                    try:
+                        db.delete_user_data(user_id)
+                        st.success("数据已清空")
+                    except Exception as e:
+                        logger.log_exception("清空数据失败", e)
+                        st.error(f"操作失败: {str(e)}")
+        
+        with col2:
+            if st.button("删除账户", type="primary"):
+                st.error("此操作将永久删除您的账户！")
+                st.info("账户删除功能需要额外确认，暂未开放")
+
+
+def main():
+    init_session_state()
+    
+    db, user_service, _, _, _ = get_services()
+    
+    if user_service.get_user_by_id(1) is None:
+        try:
+            user_service.register_user(
+                username="admin",
+                password="admin123",
+                email="admin@example.com",
+                display_name="管理员"
+            )
+            logger.info("默认管理员账户已创建: admin / admin123")
+        except Exception as e:
+            logger.warning(f"创建默认账户时出错 (可能已存在): {e}")
+    
+    if st.session_state.page_state == PageState.LOGIN:
+        show_login_page()
+    elif st.session_state.page_state == PageState.REGISTER:
+        show_register_page()
+    else:
+        show_main_app()
 
 
 if __name__ == "__main__":
